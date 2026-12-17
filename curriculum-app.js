@@ -554,12 +554,12 @@
 
   function renderContextProduction(content, step) {
     const { context, word } = step;
-    content.innerHTML = '<div class="course-skill">Воспроизведение</div><h2>Восстановите фразу по пиньиню</h2><div class="course-pinyin" style="font-size:20px;line-height:1.6">' + esc(context.pinyin) + '</div><div class="course-hint">Ключевое слово: ' + esc(word.translation_ru) + ' → ' + esc(word.hanzi) + '</div><p>Напишите естественную китайскую фразу. MiniMax проверит смысл и грамматику, а не буквальное совпадение.</p><button class="course-audio" id="courseAudio">▶ Прослушать</button><textarea class="course-input" id="courseInput" rows="3" lang="zh" autocomplete="off" placeholder="Напишите китайскую фразу"></textarea><button class="course-next" id="courseCheck">Проверить</button><div id="courseFeedback"></div>';
+    content.innerHTML = '<div class="course-skill">Воспроизведение</div><h2>Восстановите фразу по пиньиню</h2><div class="course-pinyin" style="font-size:20px;line-height:1.6">' + esc(context.pinyin) + '</div><div class="course-hint">Ключевое слово: ' + esc(word.translation_ru) + ' → ' + esc(word.hanzi) + '</div><p>Напишите естественную китайскую фразу. ИИ проверит смысл и грамматику, а не буквальное совпадение.</p><button class="course-audio" id="courseAudio">▶ Прослушать</button><textarea class="course-input" id="courseInput" rows="3" lang="zh" autocomplete="off" placeholder="Напишите китайскую фразу"></textarea><button class="course-next" id="courseCheck">Проверить</button><div id="courseFeedback"></div>';
     document.getElementById('courseAudio').onclick = () => speak(context.chinese, .78);
     document.getElementById('courseCheck').onclick = async () => {
       const value = document.getElementById('courseInput').value.trim(), button = document.getElementById('courseCheck'), feedback = document.getElementById('courseFeedback');
       if (!value) { feedback.innerHTML = '<div class="course-feedback bad">Сначала напишите фразу.</div>'; return; }
-      setAiChecking(button, true); feedback.innerHTML = '<div class="course-feedback">MiniMax проверяет смысл и грамматику…</div>';
+      setAiChecking(button, true); feedback.innerHTML = '<div class="course-feedback">ИИ проверяет смысл и грамматику…</div>';
       try {
         const result = await courseAiCheck({
           promptRu: context.translation_ru || context.ru || '',
@@ -604,7 +604,7 @@
     document.getElementById('courseCheck').onclick = async () => {
       const value = document.getElementById('courseInput').value.trim(), button = document.getElementById('courseCheck'), feedback = document.getElementById('courseFeedback');
       if (!value) { feedback.innerHTML = '<div class="course-feedback bad">Сначала напишите фразу.</div>'; return; }
-      setAiChecking(button, true); feedback.innerHTML = '<div class="course-feedback">MiniMax проверяет смысл и грамматику…</div>';
+      setAiChecking(button, true); feedback.innerHTML = '<div class="course-feedback">ИИ проверяет смысл и грамматику…</div>';
       try {
         const result = await courseAiCheck({
           promptRu: item.prompt_ru, userAnswer: value, references: item.answers || [item.answers?.[0]],
@@ -633,7 +633,7 @@
     document.getElementById('courseCheck').onclick = async () => {
       const value = document.getElementById('courseInput').value.trim(), button = document.getElementById('courseCheck'), feedback = document.getElementById('courseFeedback');
       if (!value) { feedback.innerHTML = '<div class="course-feedback bad">Сначала напишите фразу.</div>'; return; }
-      setAiChecking(button, true); feedback.innerHTML = '<div class="course-feedback">MiniMax проверяет смысл и грамматику…</div>';
+      setAiChecking(button, true); feedback.innerHTML = '<div class="course-feedback">ИИ проверяет смысл и грамматику…</div>';
       try {
         const result = await courseAiCheck({
           promptRu: item.prompt_ru, userAnswer: value, references: [item.sample_cn],

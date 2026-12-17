@@ -6,11 +6,17 @@ from pathlib import Path
 APP = Path(os.environ.get("CHINESE_STUDY_DIR", "/opt/apps/chinese-study")).resolve()
 HOST = os.environ.get("CHINESE_STUDY_HOST", "127.0.0.1")
 PORT = int(os.environ.get("CHINESE_STUDY_PORT", "8910"))
-KEY = os.environ.get("MINIMAX_API_KEY", "").strip()
-API_HOST = os.environ.get("MINIMAX_API_HOST", "https://api.minimax.io").rstrip("/")
-MODEL = os.environ.get("MINIMAX_MODEL", "MiniMax-M3").strip() or "MiniMax-M3"
-TEXT_URL = API_HOST + "/anthropic/v1/messages"
-VLM_URL = API_HOST + "/v1/coding_plan/vlm"
+# Миграция 2026-12-17: MiniMax-ключ отклонён/протух. Разбор материала и
+# проверка ответов (текстовая генерация) теперь идут через OpenCode Go;
+# распознавание фото/сканов (vision) — через Anthropic.
+ANTHROPIC_API_KEY = os.environ.get("ANTHROPIC_API_KEY", "").strip()
+ANTHROPIC_MODEL = os.environ.get("ANTHROPIC_MODEL", "claude-sonnet-5").strip() or "claude-sonnet-5"
+OPENCODE_GO_API_KEY = os.environ.get("OPENCODE_GO_API_KEY", "").strip()
+OPENCODE_GO_BASE_URL = os.environ.get("OPENCODE_GO_BASE_URL", "https://opencode.ai/inference/go/openai/v1").rstrip("/")
+OPENCODE_GO_MODEL = os.environ.get("OPENCODE_GO_MODEL", "kimi-k3.1-pro").strip() or "kimi-k3.1-pro"
+# Стабильный session id на весь процесс — OpenCode Go просит присылать его
+# для оптимизации роутинга/кэша промпта.
+_OPENCODE_SESSION = f"chinese-study-{uuid.uuid4().hex[:16]}"
 MAX_REQUEST = 55 * 1024 * 1024
 MAX_FILE = 12 * 1024 * 1024
 MAX_BATCH_FILES = 10
@@ -445,7 +451,7 @@ function enhance(){
       b.className="primary legacy-study-btn";b.textContent="Изучать слова из текста";b.onclick=()=>studyLegacyMaterial(m.id);actions.prepend(b);
     } else {
       const b=document.createElement("button");
-      b.className="primary reanalyze-btn";b.textContent="Переразобрать через MiniMax";b.onclick=()=>reanalyzeLegacyMaterial(m.id);actions.prepend(b);
+      b.className="primary reanalyze-btn";b.textContent="Переразобрать через ИИ";b.onclick=()=>reanalyzeLegacyMaterial(m.id);actions.prepend(b);
     }
 
     const del=document.createElement("button");
@@ -547,45 +553,52 @@ def merge_library(incoming):
 
 def http_json(url, payload, headers, timeout=120):
     data=json.dumps(payload,ensure_ascii=False).encode("utf-8")
+    # User-Agent обязателен: Cloudflare перед OpenCode Go блокирует дефолтный
+    # UA urllib.request ("Python-urllib/x.y", error code 1010) как бот-сигнатуру.
+    headers={"User-Agent":"chinese-study-server/1.0",**headers}
     req=urllib.request.Request(url,data=data,headers=headers,method="POST")
     try:
         with urllib.request.urlopen(req,timeout=timeout) as r:
-            obj=json.loads(r.read().decode("utf-8","replace"))
+            return json.loads(r.read().decode("utf-8","replace"))
     except urllib.error.HTTPError as e:
         body=e.read().decode("utf-8","replace")[:1200]
-        if e.code in (401,403): raise RuntimeError("MiniMax отклонил API-ключ.")
-        if e.code==429: raise RuntimeError("MiniMax: превышен лимит или закончилась квота.")
-        raise RuntimeError(f"MiniMax API {e.code}: {body}")
+        if e.code in (401,403): raise RuntimeError("Модель отклонила API-ключ.")
+        if e.code==429: raise RuntimeError("Модель: превышен лимит или закончилась квота.")
+        raise RuntimeError(f"API {e.code}: {body}")
     except urllib.error.URLError as e:
-        raise RuntimeError("VPS не смог подключиться к MiniMax API.") from e
+        raise RuntimeError("VPS не смог подключиться к API модели.") from e
     except json.JSONDecodeError as e:
-        raise RuntimeError("MiniMax вернул ответ не в JSON.") from e
-    base=obj.get("base_resp") or {}
-    code=base.get("status_code")
-    if code not in (None,0):
-        if code==1004: raise RuntimeError("MiniMax отклонил API-ключ.")
-        raise RuntimeError(f"MiniMax API {code}: {base.get('status_msg') or 'неизвестная ошибка'}")
-    return obj
+        raise RuntimeError("Модель вернула ответ не в JSON.") from e
 
 def vlm_read_image(mime, raw, page_label=""):
     # 28.10.2026: раньше одна пустая строка от VLM (бывает и на вполне
-    # читаемых фото — транзиентный сбой на стороне MiniMax, не каждый раз
+    # читаемых фото — транзиентный сбой на стороне провайдера, не каждый раз
     # воспроизводится) рушила весь пакет файлов с общей фразой "не вернул
     # распознанный текст", без единого слова о том, какой именно файл
     # виноват и что с этим делать. Теперь одна повторная попытка перед тем
     # как сдаться, и в сообщении — какой файл/страница и практический совет.
+    # Миграция 2026-12-17: было MiniMax VLM, стало Anthropic vision.
+    if not ANTHROPIC_API_KEY: raise RuntimeError("На VPS не настроен ANTHROPIC_API_KEY.")
     if mime not in ("image/jpeg","image/png","image/webp"): mime="image/jpeg"
-    payload={"prompt":VISION_PROMPT+(f"\nЭто {page_label}." if page_label else ""),"image_url":f"data:{mime};base64,"+base64.b64encode(raw).decode("ascii")}
+    prompt=VISION_PROMPT+(f"\nЭто {page_label}." if page_label else "")
+    payload={
+        "model":ANTHROPIC_MODEL,"max_tokens":8000,
+        "messages":[{"role":"user","content":[
+            {"type":"image","source":{"type":"base64","media_type":mime,"data":base64.b64encode(raw).decode("ascii")}},
+            {"type":"text","text":prompt},
+        ]}],
+    }
     for attempt in range(2):
-        resp=http_json(VLM_URL,payload,{"Authorization":"Bearer "+KEY,"MM-API-Source":"Minimax-MCP","Content-Type":"application/json"},120)
-        text=str(resp.get("content") or "").strip()
+        resp=http_json("https://api.anthropic.com/v1/messages",payload,{"x-api-key":ANTHROPIC_API_KEY,"anthropic-version":"2023-06-01","Content-Type":"application/json"},120)
+        parts=[b.get("text","") for b in resp.get("content",[]) if b.get("type")=="text" and b.get("text")]
+        text="\n".join(parts).strip()
         if text:
             return text
         if attempt==0:
             time.sleep(1.5)
     where=f" для «{page_label}»" if page_label else ""
     raise RuntimeError(
-        f"MiniMax VLM не вернул распознанный текст{where} (дважды подряд). "
+        f"Claude не вернул распознанный текст{where} (дважды подряд). "
         f"Попробуйте переснять фото при лучшем освещении, без бликов и "
         f"размытия, либо загрузить его отдельно от остальных."
     )
@@ -644,27 +657,34 @@ def parse_model_json(s):
             except json.JSONDecodeError:pass
         salvaged=_salvage_truncated_object(s)
         if salvaged is not None:return salvaged
-        raise RuntimeError("MiniMax вернул некорректный JSON темы (ответ, похоже, оборвался на лимите токенов).")
+        raise RuntimeError("Модель вернула некорректный JSON темы (ответ, похоже, оборвался на лимите токенов).")
 
 
-def minimax_text_json(system_prompt, user_text, max_tokens=5000, timeout=120):
-    if not KEY:
-        raise RuntimeError("На VPS не настроен MINIMAX_API_KEY.")
+def opencode_text_json(system_prompt, user_text, max_tokens=5000, timeout=120):
+    """Текстовая генерация через OpenCode Go. Свободный текст + просьба
+    "верни только JSON" в промпте (как раньше у MiniMax) — не tool-calling,
+    чтобы не переписывать все промпты этого файла под формальные JSON Schema;
+    parse_model_json/_salvage_truncated_object уже умеют разбирать такой
+    свободный вывод, включая обрыв на лимите токенов."""
+    if not OPENCODE_GO_API_KEY:
+        raise RuntimeError("На VPS не настроен OPENCODE_GO_API_KEY.")
     payload={
-        "model":MODEL,
+        "model":OPENCODE_GO_MODEL,
         "max_tokens":max_tokens,
-        "system":system_prompt,
-        "messages":[{"role":"user","content":user_text}]
+        "messages":[
+            {"role":"system","content":system_prompt},
+            {"role":"user","content":user_text},
+        ],
     }
     resp=http_json(
-        TEXT_URL,payload,
-        {"X-Api-Key":KEY,"Authorization":"Bearer "+KEY,"Content-Type":"application/json","anthropic-version":"2023-06-01"},
+        OPENCODE_GO_BASE_URL+"/chat/completions",payload,
+        {"Authorization":"Bearer "+OPENCODE_GO_API_KEY,"Content-Type":"application/json","x-opencode-session":_OPENCODE_SESSION},
         timeout
     )
-    parts=[x.get("text","") for x in resp.get("content",[]) if x.get("type")=="text" and x.get("text")]
-    if not parts:
-        raise RuntimeError("MiniMax M3 не вернул текстовый результат.")
-    return parse_model_json("\n".join(parts))
+    text=str(((resp.get("choices") or [{}])[0].get("message") or {}).get("content") or "").strip()
+    if not text:
+        raise RuntimeError("OpenCode Go не вернул текстовый результат.")
+    return parse_model_json(text)
 
 
 def generate_topic_exercises(payload):
@@ -711,7 +731,7 @@ def generate_topic_exercises(payload):
         +"\nSOURCE:\n"+source
         +"\nEXISTING:\n"+json.dumps(existing,ensure_ascii=False)[:26000]
     )
-    out=minimax_text_json(system_prompt,user_text,max_tokens=9000,timeout=180)
+    out=opencode_text_json(system_prompt,user_text,max_tokens=9000,timeout=180)
 
     grammar=[]
     for g in out.get("grammar",[]) if isinstance(out.get("grammar"),list) else []:
@@ -765,7 +785,7 @@ def generate_topic_exercises(payload):
 
     result={"grammar":grammar[:4],"readings":readings[:3],"builds":builds[:4],"productions":productions[:4]}
     if sum(len(v) for v in result.values())<8:
-        raise RuntimeError("MiniMax создал слишком мало корректных новых заданий. Попробуй ещё раз.")
+        raise RuntimeError("Модель создала слишком мало корректных новых заданий. Попробуй ещё раз.")
     return result
 
 
@@ -823,7 +843,7 @@ def check_chinese_answer(payload):
         f"PINYIN ЭТАЛОНА:\n{reference_pinyin}\n"
         f"ДОПОЛНИТЕЛЬНЫЙ КОНТЕКСТ:\n{context}"
     )
-    out=minimax_text_json(system_prompt,user_text,max_tokens=2200,timeout=90)
+    out=opencode_text_json(system_prompt,user_text,max_tokens=2200,timeout=90)
     verdict=str(out.get("verdict") or "").strip().lower()
     if verdict not in ("correct","acceptable","needs_fix"):
         verdict="needs_fix"
@@ -865,15 +885,11 @@ def text_analyze(extracted,note="",hsk_level=3):
     # словарь, и 4 вида упражнений — на насыщенном материале это упиралось в
     # лимит токенов посередине JSON, из-за чего парсер падал с сырой ошибкой
     # на пользователя ("Expecting ',' delimiter..."). 22000 — безопасный запас
-    # ниже уже проверенного рабочего потолка этого API (отвечает на 24000).
-    payload={"model":MODEL,"max_tokens":22000,"system":SYSTEM_PROMPT,"messages":[{"role":"user","content":user_text}]}
-    resp=http_json(TEXT_URL,payload,{"X-Api-Key":KEY,"Authorization":"Bearer "+KEY,"Content-Type":"application/json","anthropic-version":"2023-06-01"},260)
-    parts=[x.get("text","") for x in resp.get("content",[]) if x.get("type")=="text" and x.get("text")]
-    if not parts:raise RuntimeError("MiniMax M3 не вернул текстовый результат.")
-    out=parse_model_json("\n".join(parts))
+    # (с OpenCode Go/kimi — ещё больше, чем было у MiniMax).
+    out=opencode_text_json(SYSTEM_PROMPT,user_text,max_tokens=22000,timeout=260)
     required=["title_cn","title_pinyin","title_ru","summary_ru","source_text_cn","source_pinyin","words","grammar","readings","builds","productions"]
     missing=[k for k in required if k not in out]
-    if missing:raise RuntimeError("В ответе MiniMax не хватает полей: "+", ".join(missing))
+    if missing:raise RuntimeError("В ответе модели не хватает полей: "+", ".join(missing))
     out["words"]=dedupe_words(out.get("words"))
     sanitize_word_examples(out.get("words"))
     return out
@@ -936,7 +952,8 @@ def analyze(payload, progress=None):
         if progress:
             try: progress(stage, detail)
             except Exception: pass
-    if not KEY:raise RuntimeError("На VPS не настроен MINIMAX_API_KEY.")
+    if not ANTHROPIC_API_KEY:raise RuntimeError("На VPS не настроен ANTHROPIC_API_KEY (для распознавания фото).")
+    if not OPENCODE_GO_API_KEY:raise RuntimeError("На VPS не настроен OPENCODE_GO_API_KEY (для разбора материала).")
     note=str(payload.get("text") or "").strip()
 
     raw_items=payload.get("files")
@@ -996,7 +1013,7 @@ def analyze(payload, progress=None):
             _p("reading_image",f"{file_no}/{file_count} · {filename}")
             parts.append(header+"\\n"+vlm_read_image(mime,raw,f"файл {filename}"))
         elif mime=="image/gif":
-            raise ValueError(f"GIF «{filename}» не поддерживается MiniMax VLM. Сохрани кадр как JPG/PNG/WebP.")
+            raise ValueError(f"GIF «{filename}» не поддерживается распознаванием. Сохрани кадр как JPG/PNG/WebP.")
         elif mime.startswith("text/") or mime in ("application/octet-stream","") or filename.lower().endswith(".txt"):
             _p("reading_text",f"{file_no}/{file_count} · {filename}")
             parts.append(header+"\\n"+raw.decode("utf-8","replace")[:90000])
@@ -1110,7 +1127,7 @@ class Handler(SimpleHTTPRequestHandler):
     def do_GET(self):
         path=self.path.split("?",1)[0]
         if path.rstrip("/")=="/api/health":
-            return self.send_json(200,{"ok":True,"version":APP_VERSION,"provider":"MiniMax","ai_configured":bool(KEY),"model":MODEL,"vision":"coding_plan/vlm","saved_material_actions":True,"curriculum":"1.2.0"})
+            return self.send_json(200,{"ok":True,"version":APP_VERSION,"provider":"OpenCode Go + Anthropic","ai_configured":bool(OPENCODE_GO_API_KEY and ANTHROPIC_API_KEY),"model":OPENCODE_GO_MODEL,"vision":"anthropic","saved_material_actions":True,"curriculum":"1.2.0"})
         if path.rstrip("/")=="/api/state":
             return self.send_json(200,read_sync_state())
         if path.rstrip("/")=="/api/library":
@@ -1222,5 +1239,5 @@ class Handler(SimpleHTTPRequestHandler):
 
 if __name__=="__main__":
     APP.mkdir(parents=True,exist_ok=True)
-    print(f"Chinese Study {APP_VERSION} + Curriculum 1.2 + MiniMax on http://{HOST}:{PORT}",flush=True)
+    print(f"Chinese Study {APP_VERSION} + Curriculum 1.2 + OpenCode Go/Anthropic on http://{HOST}:{PORT}",flush=True)
     ThreadingHTTPServer((HOST,PORT),Handler).serve_forever()
